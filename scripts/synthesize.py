@@ -210,8 +210,7 @@ def main() -> None:
                     row["content"],
                     # tags is text[]: pass a real Python list. The JSON string
                     # I first used here fails as "malformed array literal".
-                    [f"member:{mid}" for mid in row["member_ids"][:12]]
-                    + [f"theme:{row['theme_seed']}"],
+                    [f"member:{mid}" for mid in row["member_ids"]] + [f"theme:{row['theme_seed']}"],
                 ),
             )
         conn.commit()

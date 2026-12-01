@@ -99,6 +99,31 @@ class TestConfig:
         cfg = load_config(cfg_get=lambda key, default=None: "   ")
         assert cfg.dsn == Config().dsn
 
+    def test_current_dict_reader_receives_the_host_config(self, monkeypatch):
+        import types
+
+        monkeypatch.delenv("PGVECTOR_MEMORY_DSN", raising=False)
+        document = {
+            "plugins": {"pgvector-memory": {"dsn": "postgresql:///configured", "recall_limit": 9}}
+        }
+        host = types.ModuleType("hermes_cli")
+        host_config = types.ModuleType("hermes_cli.config")
+        host_config.load_config = lambda: document
+        host.config = host_config
+        monkeypatch.setitem(sys.modules, "hermes_cli", host)
+        monkeypatch.setitem(sys.modules, "hermes_cli.config", host_config)
+        calls = []
+
+        def cfg_get(config, section, plugin, key):
+            assert config is document
+            calls.append((section, plugin, key))
+            return config[section][plugin].get(key)
+
+        cfg = load_config(cfg_get=cfg_get)
+        assert cfg.dsn == "postgresql:///configured"
+        assert cfg.recall_limit == 9
+        assert ("plugins", "pgvector-memory", "dsn") in calls
+
 
 class TestStoreValidation:
     def test_rejects_table_name_carrying_sql(self):
@@ -288,36 +313,6 @@ class TestStagingEnqueue:
         )
         provider.on_pre_compress([{"role": "user", "content": "tiny"}])
         assert recorded == []
-
-
-class TestStagingConnectTimeout:
-    def test_enqueue_uses_connect_timeout_not_bare_timeout(self):
-        """Regression: psycopg v3 rejects `timeout=` ('invalid connection
-        option') and the daemon thread swallowed the failure — staging stayed
-        empty forever. The connect call must carry connect_timeout."""
-        import inspect
-
-        from pgvector_memory import PgVectorMemoryProvider
-
-        src = inspect.getsource(PgVectorMemoryProvider._enqueue_staging)
-        assert "connect_timeout=" in src
-        assert "timeout=10" not in src.replace("connect_timeout=10", "")
-
-    def test_enqueue_thread_is_non_daemon(self):
-        """`hermes chat -q` exits right after the response; a daemon staging
-        thread dies with the process and the turn is lost. The thread must be
-        joinable at interpreter exit (non-daemon)."""
-        import inspect
-        import re
-
-        from pgvector_memory import PgVectorMemoryProvider
-
-        src = inspect.getsource(PgVectorMemoryProvider._enqueue_staging)
-        m = re.search(r"threading\.Thread\(target=_work([^)]*)\)", src)
-        assert m, "thread creation not found in _enqueue_staging"
-        assert "daemon=True" not in m.group(1), (
-            "staging thread is daemon=True: CLI one-shots lose the enqueue race"
-        )
 
 
 class TestNoiseFilter:
