@@ -80,7 +80,8 @@ jobs:
           # a broken database or embedder and still report the build green,
           # so treat any skip as a failure.
           set -euo pipefail
-          pytest tests/test_integration.py -v -rs | tee out.txt
+          pytest tests/test_integration.py tests/test_supersession_visibility.py \
+            tests/test_staging_integration.py tests/test_synthesis_integration.py -v -rs | tee out.txt
           if grep -qE '[0-9]+ skipped' out.txt; then
             echo "::error::Integration tests skipped — the stack did not come up"
             exit 1

@@ -26,22 +26,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pgvector_memory.store import MemoryStore  # noqa: E402
 
-requires_stack = pytest.mark.skipif(
-    not Path("/run/postgresql").exists(),
-    reason="postgres socket unavailable",
-)
-
 DIMS = 768
 
 
 def _vec(seed: float) -> list[float]:
-    return [seed] * DIMS
+    return [seed, 1.0 - seed] + [0.0] * (DIMS - 2)
 
 
 @pytest.fixture()
-def store():
+def store(postgres_dsn):
     table = f"test_sup_{uuid.uuid4().hex[:10]}"
-    s = MemoryStore("postgresql:///hermes_memory?host=/run/postgresql", DIMS, table)
+    s = MemoryStore(postgres_dsn, DIMS, table)
     s.connect()
     s.ensure_schema()
     yield s
@@ -54,7 +49,6 @@ def store():
         s.close()
 
 
-@requires_stack
 class TestLiveFilterContract:
     def test_c1_search_excludes_superseded_by_default(self, store):
         old = store.add(
@@ -101,17 +95,18 @@ class TestLiveFilterContract:
         ids = {h["id"] for h in hits}
         assert {old, new} <= ids, "include_superseded=True must surface both generations"
 
-    def test_c3_retired_row_does_not_consume_a_slot(self, store):
-        # 3 live memories + 1 retired. limit=3 must return exactly the 3 LIVE
-        # ones: the retired row ranks between them but is filtered IN SQL, so
-        # the slot goes to a live row instead of being wasted.
+    @pytest.mark.parametrize("query_text", ("", "fato"))
+    def test_c3_retired_row_does_not_consume_a_slot(self, store, query_text):
+        # Four live memories and one retired row compete for three slots.
+        # The heir is nearest to the query; the retired row must be excluded
+        # before the limit is applied, in both vector and hybrid recall.
         store.add("alpha fato", _vec(0.60), kind="fact")
         store.add("beta fato", _vec(0.61), kind="fact")
         retired = store.add("gama fato (antigo)", _vec(0.62), kind="fact")
         store.add("delta fato", _vec(0.63), kind="fact")
         heir = store.add("gama fato (novo)", _vec(0.62), kind="fact")
         store.supersede_by_key(retired, heir)
-        hits = store.search(_vec(0.62), "fato", limit=3)
+        hits = store.search(_vec(0.62), query_text, limit=3)
         ids = [h["id"] for h in hits]
         assert len(ids) == 3
         assert retired not in ids, "retired row consumed a result slot"
