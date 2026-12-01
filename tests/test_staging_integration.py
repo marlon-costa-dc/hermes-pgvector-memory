@@ -87,6 +87,37 @@ def test_enqueue_commits_and_deduplicates(postgres_schema_dsn, staging_threads, 
     assert "staging enqueue failed" not in caplog.text
 
 
+@pytest.mark.parametrize(("configured", "expected"), ((3, 3), (0, 10), (20, 10)))
+def test_staging_preserves_a_stricter_connect_timeout(
+    postgres_schema_dsn, staging_threads, monkeypatch, configured, expected
+):
+    dsn = make_conninfo(postgres_schema_dsn, connect_timeout=configured)
+    parameters = conninfo_to_dict(dsn)
+    prompt = f"connection timeout {uuid.uuid4().hex}"
+    connections = []
+    connect = psycopg.connect
+
+    def record_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        if threading.current_thread().name == "pgvec-staging":
+            connections.append(conn.info.get_parameters())
+        return conn
+
+    monkeypatch.setattr(psycopg, "connect", record_connect)
+    worker = _enqueue(dsn, prompt, staging_threads)
+    worker.join(timeout=15)
+    assert not worker.is_alive()
+    assert len(connections) == 1
+    actual = connections[0]
+    assert actual["connect_timeout"] == str(expected)
+    assert actual["options"] == parameters["options"]
+    assert actual["application_name"] == parameters["application_name"]
+    with connect(postgres_schema_dsn) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM distill_prompts WHERE prompt = %s", (prompt,)
+        ).fetchone() == (1,)
+
+
 def test_daemon_caller_still_starts_a_non_daemon_worker(postgres_schema_dsn, staging_threads):
     dsn = postgres_schema_dsn
     prompt = f"daemon caller {uuid.uuid4().hex}"
