@@ -363,12 +363,20 @@ class PgVectorMemoryProvider(MemoryProvider):
             try:
                 import psycopg
 
+                connect_timeout = int(
+                    psycopg.conninfo.conninfo_to_dict(dsn).get(
+                        "connect_timeout", _STAGING_TIMEOUT_SECONDS
+                    )
+                )
+                if connect_timeout <= 0 or connect_timeout > _STAGING_TIMEOUT_SECONDS:
+                    connect_timeout = _STAGING_TIMEOUT_SECONDS
+
                 # Keep DSN options intact and reuse the ten-second connection budget.
                 # PostgreSQL disables statement_timeout before finishing COMMIT;
                 # lock_timeout still bounds deferred lock waits during that phase.
                 # Preserve each stricter server/DSN timeout, transaction-locally.
                 with (
-                    psycopg.connect(dsn, connect_timeout=_STAGING_TIMEOUT_SECONDS) as conn,
+                    psycopg.connect(dsn, connect_timeout=connect_timeout) as conn,
                     conn.cursor() as cur,
                 ):
                     cur.execute(
