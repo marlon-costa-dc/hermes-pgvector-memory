@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
@@ -130,3 +132,51 @@ if not HERMES_AVAILABLE:
     agent_pkg.memory_provider = mp
     sys.modules["agent"] = agent_pkg
     sys.modules["agent.memory_provider"] = mp
+
+
+@pytest.fixture
+def postgres_dsn():
+    import psycopg
+
+    from pgvector_memory.config import DEFAULT_DSN
+
+    dsn = os.environ.get("PGVECTOR_MEMORY_DSN", DEFAULT_DSN)
+    unavailable = pytest.fail if os.environ.get("GITHUB_ACTIONS") == "true" else pytest.skip
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            exts = {row[0] for row in conn.execute("SELECT extname FROM pg_extension")}
+            has_diskann = (
+                conn.execute("SELECT amname FROM pg_am WHERE amname = 'diskann'").fetchone()
+                is not None
+            )
+    except psycopg.OperationalError as exc:
+        unavailable(f"PostgreSQL unavailable: {exc}")
+    if "vector" not in exts:
+        unavailable("pgvector extension not installed in this database")
+    if not has_diskann:
+        unavailable("pgvectorscale (diskann access method) not available")
+    return dsn
+
+
+@pytest.fixture
+def postgres_schema_dsn(postgres_dsn):
+    """Isolate fixed staging table names without changing the supplied database."""
+    from uuid import uuid4
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    schema = f"test_pipeline_{uuid4().hex}"
+    options = conninfo_to_dict(postgres_dsn).get("options", "")
+    dsn = make_conninfo(
+        postgres_dsn,
+        options=f"{options} -c search_path={schema},public".strip(),
+        application_name=schema,
+    )
+    with psycopg.connect(postgres_dsn, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            yield dsn
+        finally:
+            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

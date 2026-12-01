@@ -16,8 +16,9 @@ jobs:
       - run: uvx ruff check .
       - run: uvx ruff format --check --diff .
 
-  unit:
+  unit_matrix:
     # No database, no Ollama: the layers that must pass everywhere.
+    name: unit (${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -29,6 +30,20 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: pip install pytest 'psycopg[binary]'
       - run: pytest tests/test_unit.py tests/test_contract.py -v
+
+  unit:
+    needs: unit_matrix
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    env:
+      UNIT_RESULT: ${{ needs.unit_matrix.result }}
+    steps:
+      - name: Require every Python unit-test job
+        run: |
+          if [ "$UNIT_RESULT" != "success" ]; then
+            echo "::error::Unit-test matrix did not succeed: $UNIT_RESULT"
+            exit 1
+          fi
 
   integration:
     # Real PostgreSQL with pgvector + pgvectorscale, real embeddings.
@@ -80,7 +95,8 @@ jobs:
           # a broken database or embedder and still report the build green,
           # so treat any skip as a failure.
           set -euo pipefail
-          pytest tests/test_integration.py -v -rs | tee out.txt
+          pytest tests/test_integration.py tests/test_supersession_visibility.py \
+            tests/test_staging_integration.py tests/test_synthesis_integration.py -v -rs | tee out.txt
           if grep -qE '[0-9]+ skipped' out.txt; then
             echo "::error::Integration tests skipped — the stack did not come up"
             exit 1
