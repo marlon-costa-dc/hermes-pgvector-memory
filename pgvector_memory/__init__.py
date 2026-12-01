@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 __version__ = "0.3.0"
 SYNTH_MODEL = "qwen3:4b"
+_STAGING_TIMEOUT_SECONDS = 10
 
 REMEMBER_SCHEMA = {
     "name": "pgvector_remember",
@@ -362,14 +363,22 @@ class PgVectorMemoryProvider(MemoryProvider):
             try:
                 import psycopg
 
-                # psycopg's connection context manager commits on clean exit
-                # and closes the connection; no manual close needed.
-                # libpq's connect timeout is connect_timeout; a bare
-                # `timeout=` is rejected by psycopg v3 ("invalid connection
-                # option") and the enqueue silently died. connect_timeout
-                # bounds only the TCP/connect handshake — the interpreter-exit
-                # wait is additionally bounded by the (fast) INSERT itself.
-                with psycopg.connect(dsn, connect_timeout=10) as conn, conn.cursor() as cur:
+                # Keep DSN options intact. The existing ten-second connection
+                # budget also caps each staging SQL statement, including COMMIT.
+                # A stricter server/DSN timeout wins; the change is transaction-local.
+                with (
+                    psycopg.connect(dsn, connect_timeout=_STAGING_TIMEOUT_SECONDS) as conn,
+                    conn.cursor() as cur,
+                ):
+                    cur.execute(
+                        """SELECT set_config(
+                               'statement_timeout',
+                               LEAST(NULLIF(setting::integer, 0), %s)::text,
+                               true
+                           )
+                           FROM pg_settings WHERE name = 'statement_timeout'""",
+                        (_STAGING_TIMEOUT_SECONDS * 1000,),
+                    )
                     cur.execute(_STAGING_DDL)
                     cur.execute(
                         _STAGING_INSERT,
@@ -378,12 +387,10 @@ class PgVectorMemoryProvider(MemoryProvider):
             except Exception as exc:
                 logger.warning("pgvector-memory staging enqueue failed: %s", exc)
 
-        # Non-daemon: `hermes chat -q` exits right after printing the response,
-        # and a daemon thread dies with the process — the enqueue loses that
-        # race on every CLI one-shot. A regular thread makes interpreter exit
-        # WAIT for the insert (bounded by connect_timeout + the query itself);
-        # long-lived gateway/desktop processes are unaffected either way.
-        threading.Thread(target=_work, name="pgvec-staging").start()
+        # CLI one-shots must wait for the enqueue even when the caller is a
+        # daemon. SQL timeouts cover server execution and lock waits, not an
+        # absolute deadline for network failures.
+        threading.Thread(target=_work, daemon=False, name="pgvec-staging").start()
 
     def on_memory_write(
         self,

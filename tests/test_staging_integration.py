@@ -15,7 +15,7 @@ import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from pgvector_memory import PgVectorMemoryProvider, _STAGING_DDL, _STAGING_INSERT
+from pgvector_memory import _STAGING_DDL, _STAGING_INSERT, PgVectorMemoryProvider
 from pgvector_memory.config import Config
 
 
@@ -40,9 +40,7 @@ def _enqueue(dsn, prompt, workers, *, daemon_caller=False):
     provider = PgVectorMemoryProvider(Config(dsn=dsn))
     before = len(workers)
     if daemon_caller:
-        caller = threading.Thread(
-            target=provider._enqueue_staging, args=(prompt,), daemon=True
-        )
+        caller = threading.Thread(target=provider._enqueue_staging, args=(prompt,), daemon=True)
         caller.start()
         caller.join(timeout=5)
         assert not caller.is_alive()
@@ -89,9 +87,7 @@ def test_enqueue_commits_and_deduplicates(postgres_schema_dsn, staging_threads, 
     assert "staging enqueue failed" not in caplog.text
 
 
-def test_daemon_caller_still_starts_a_non_daemon_worker(
-    postgres_schema_dsn, staging_threads
-):
+def test_daemon_caller_still_starts_a_non_daemon_worker(postgres_schema_dsn, staging_threads):
     dsn = postgres_schema_dsn
     prompt = f"daemon caller {uuid.uuid4().hex}"
     with psycopg.connect(dsn) as blocker:
@@ -160,9 +156,7 @@ def test_staging_sql_timeout_releases_worker_under_lock(
 
 def test_stricter_dsn_timeout_is_preserved(postgres_schema_dsn, staging_threads, caplog):
     options = conninfo_to_dict(postgres_schema_dsn).get("options", "")
-    dsn = make_conninfo(
-        postgres_schema_dsn, options=f"{options} -c statement_timeout=500ms"
-    )
+    dsn = make_conninfo(postgres_schema_dsn, options=f"{options} -c statement_timeout=500ms")
     prompt = f"shorter timeout {uuid.uuid4().hex}"
     caplog.set_level(logging.WARNING, logger="pgvector_memory")
     with (

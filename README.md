@@ -93,6 +93,8 @@ Every key is overridable by environment variable: `PGVECTOR_MEMORY_DSN`, `PGVECT
 
 **On `auto_capture_turns`:** off by default and worth keeping off. Storing every turn grows the table fast and fills recall with conversational filler that crowds out curated facts. Explicit `pgvector_remember` calls and mirrored `MEMORY.md` writes are the signal; turn capture is the noise.
 
+**On staging capture:** the worker is non-daemon so CLI one-shots wait for its insert. Connection establishment retains its ten-second timeout. Each SQL statement, including commit, has a transaction-local ten-second limit; an existing shorter `statement_timeout` is preserved. The supplied DSN and other connection options are retained. A timeout is logged as a failed best-effort capture, with no successful checkpoint claim. These SQL limits do not provide an absolute deadline for a network failure.
+
 **On `min_similarity`:** applies only to automatic recall. Explicit `pgvector_recall` calls bypass the floor — when the agent is deliberately searching, it should see weak matches too.
 
 ## Tools
