@@ -363,20 +363,22 @@ class PgVectorMemoryProvider(MemoryProvider):
             try:
                 import psycopg
 
-                # Keep DSN options intact. The existing ten-second connection
-                # budget also caps each staging SQL statement, including COMMIT.
-                # A stricter server/DSN timeout wins; the change is transaction-local.
+                # Keep DSN options intact and reuse the ten-second connection budget.
+                # PostgreSQL disables statement_timeout before finishing COMMIT;
+                # lock_timeout still bounds deferred lock waits during that phase.
+                # Preserve each stricter server/DSN timeout, transaction-locally.
                 with (
                     psycopg.connect(dsn, connect_timeout=_STAGING_TIMEOUT_SECONDS) as conn,
                     conn.cursor() as cur,
                 ):
                     cur.execute(
                         """SELECT set_config(
-                               'statement_timeout',
+                               name,
                                LEAST(NULLIF(setting::integer, 0), %s)::text,
                                true
                            )
-                           FROM pg_settings WHERE name = 'statement_timeout'""",
+                           FROM pg_settings
+                           WHERE name IN ('statement_timeout', 'lock_timeout')""",
                         (_STAGING_TIMEOUT_SECONDS * 1000,),
                     )
                     cur.execute(_STAGING_DDL)

@@ -99,7 +99,6 @@ class TestConfig:
         cfg = load_config(cfg_get=lambda key, default=None: "   ")
         assert cfg.dsn == Config().dsn
 
-
     def test_current_dict_reader_receives_the_host_config(self, monkeypatch):
         import types
 

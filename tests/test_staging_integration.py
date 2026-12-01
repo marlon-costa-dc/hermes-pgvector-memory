@@ -145,7 +145,8 @@ def test_staging_sql_timeout_releases_worker_under_lock(
             worker.join(timeout=15)
             assert not worker.is_alive(), f"{phase} was not bounded by the SQL timeout"
             assert "staging enqueue failed" in caplog.text
-            assert "statement timeout" in caplog.text
+            expected_timeout = "lock timeout" if phase == "COMMIT" else "statement timeout"
+            assert expected_timeout in caplog.text
             if phase != "CREATE":
                 assert observer.execute(
                     "SELECT count(*) FROM distill_prompts WHERE prompt = %s", (prompt,)
@@ -154,9 +155,12 @@ def test_staging_sql_timeout_releases_worker_under_lock(
             blocker.rollback()
 
 
-def test_stricter_dsn_timeout_is_preserved(postgres_schema_dsn, staging_threads, caplog):
+@pytest.mark.parametrize("timeout_setting", ("statement_timeout", "lock_timeout"))
+def test_stricter_dsn_timeout_is_preserved(
+    postgres_schema_dsn, staging_threads, caplog, timeout_setting
+):
     options = conninfo_to_dict(postgres_schema_dsn).get("options", "")
-    dsn = make_conninfo(postgres_schema_dsn, options=f"{options} -c statement_timeout=500ms")
+    dsn = make_conninfo(postgres_schema_dsn, options=f"{options} -c {timeout_setting}=500ms")
     prompt = f"shorter timeout {uuid.uuid4().hex}"
     caplog.set_level(logging.WARNING, logger="pgvector_memory")
     with (
@@ -170,6 +174,6 @@ def test_stricter_dsn_timeout_is_preserved(postgres_schema_dsn, staging_threads,
             _wait_for_lock(observer, dsn, "INSERT")
             worker.join(timeout=3)
             assert not worker.is_alive(), "the existing shorter timeout was overridden"
-            assert "statement timeout" in caplog.text
+            assert timeout_setting.replace("_", " ") in caplog.text
         finally:
             blocker.rollback()
