@@ -19,14 +19,19 @@ Config in $HERMES_HOME/config.yaml:
 
 from __future__ import annotations
 
-import hashlib
+import json
 import logging
 import re
+import subprocess
+import sys
 import threading
+from pathlib import Path
 from typing import Any
 
 from agent.memory_provider import MemoryProvider, RecallStatus, is_trivial_prompt
 
+from ._staging import _STAGING_DDL as _STAGING_DDL
+from ._staging import _STAGING_INSERT as _STAGING_INSERT
 from .config import Config, load_config
 from .embeddings import EmbeddingError, OllamaEmbedder
 from .store import MemoryStore, StoreError
@@ -36,6 +41,9 @@ logger = logging.getLogger(__name__)
 __version__ = "0.3.0"
 SYNTH_MODEL = "qwen3:4b"
 _STAGING_TIMEOUT_SECONDS = 10
+# One connection budget plus one transaction budget bounds the whole worker.
+_STAGING_DEADLINE_SECONDS = 2 * _STAGING_TIMEOUT_SECONDS
+_STAGING_SCRIPT = Path(__file__).with_name("_staging.py")
 
 REMEMBER_SCHEMA = {
     "name": "pgvector_remember",
@@ -163,11 +171,11 @@ class PgVectorMemoryProvider(MemoryProvider):
     @property
     def config(self) -> Config:
         if self._config is None:
-            try:
-                from hermes_cli.config import cfg_get
-            except ImportError:
-                cfg_get = None
-            self._config = load_config(cfg_get)
+            from hermes_cli.config import cfg_get
+            from hermes_cli.config import load_config as load_host_config
+
+            document = load_host_config()
+            self._config = load_config(cfg_get(document, "plugins", "pgvector-memory"))
         return self._config
 
     def is_available(self) -> bool:
@@ -348,7 +356,7 @@ class PgVectorMemoryProvider(MemoryProvider):
     def _enqueue_staging(
         self, prompt: str, *, origin: str = "hermes", session_id: str = ""
     ) -> None:
-        """Insert one turn into distill_prompts on a background thread.
+        """Insert one turn into distill_prompts in a bounded background process.
 
         Idempotent via prompt_sha256 UNIQUE. Creates the table on first use.
         Failures are logged, never raised: capture must not break the turn.
@@ -356,50 +364,32 @@ class PgVectorMemoryProvider(MemoryProvider):
         prompt = (prompt or "").strip()
         if not prompt:
             return
-        digest = hashlib.sha256(prompt.encode("utf-8")).digest()
-        dsn = self.config.dsn
+        payload = {
+            "dsn": self.config.dsn,
+            "prompt": prompt,
+            "origin": origin,
+            "session_id": session_id,
+            "timeout_seconds": _STAGING_TIMEOUT_SECONDS,
+        }
 
         def _work() -> None:
             try:
-                import psycopg
-
-                connect_timeout = float(
-                    psycopg.conninfo.conninfo_to_dict(dsn).get(
-                        "connect_timeout", _STAGING_TIMEOUT_SECONDS
-                    )
+                subprocess.run(
+                    [sys.executable, str(_STAGING_SCRIPT)],
+                    input=json.dumps(payload),
+                    text=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=_STAGING_DEADLINE_SECONDS,
+                    check=True,
                 )
-                if connect_timeout <= 0 or connect_timeout > _STAGING_TIMEOUT_SECONDS:
-                    connect_timeout = _STAGING_TIMEOUT_SECONDS
-
-                # Keep DSN options intact and reuse the ten-second connection budget.
-                # PostgreSQL disables statement_timeout before finishing COMMIT;
-                # lock_timeout still bounds deferred lock waits during that phase.
-                # Preserve each stricter server/DSN timeout, transaction-locally.
-                with (
-                    psycopg.connect(dsn, connect_timeout=connect_timeout) as conn,
-                    conn.cursor() as cur,
-                ):
-                    cur.execute(
-                        """SELECT set_config(
-                               name,
-                               LEAST(NULLIF(setting::integer, 0), %s)::text,
-                               true
-                           )
-                           FROM pg_settings
-                           WHERE name IN ('statement_timeout', 'lock_timeout')""",
-                        (_STAGING_TIMEOUT_SECONDS * 1000,),
-                    )
-                    cur.execute(_STAGING_DDL)
-                    cur.execute(
-                        _STAGING_INSERT,
-                        (origin, "sync_turn", session_id or "", prompt, len(prompt), digest),
-                    )
+            except subprocess.CalledProcessError as exc:
+                logger.warning("pgvector-memory staging enqueue failed: %s", exc.stderr.strip())
             except Exception as exc:
                 logger.warning("pgvector-memory staging enqueue failed: %s", exc)
 
-        # CLI one-shots must wait for the enqueue even when the caller is a
-        # daemon. SQL timeouts cover server execution and lock waits, not an
-        # absolute deadline for network failures.
+        # CLI one-shots wait for the supervisor. subprocess.run kills and reaps
+        # the writer on deadline, including stalls after connection succeeds.
         threading.Thread(target=_work, daemon=False, name="pgvec-staging").start()
 
     def on_memory_write(
@@ -714,13 +704,11 @@ class PgVectorMemoryProvider(MemoryProvider):
 
     def save_config(self, values: dict[str, Any], hermes_home: str) -> None:
         """Persist non-secret settings under plugins.pgvector-memory."""
-        try:
-            from hermes_cli.config import cfg_set
-        except ImportError:
-            logger.warning("hermes_cli.config unavailable; config not saved")
-            return
-        for key, value in values.items():
-            cfg_set(f"plugins.pgvector-memory.{key}", value)
+        from hermes_cli.config import ConfigStore
+
+        ConfigStore.for_home(hermes_home).patch_keys(
+            set_keys={f"plugins.pgvector-memory.{key}": value for key, value in values.items()}
+        )
 
 
 _NOISE_WORDS = frozenset(
@@ -783,32 +771,6 @@ def _is_noisy_user_text(text: str | None) -> bool:
         return True  # bare punctuation: "?", "...", "!?"
     words = re.findall(r"\w+", stripped.lower())
     return bool(words) and all(w in _NOISE_WORDS for w in words)
-
-
-# v0.3 staging ingestion: the distill_prompts table owned by
-# scripts/distill_prompts.py. Created on demand so a plugin running against a
-# database that never saw the distill script still works.
-_STAGING_DDL = """
-CREATE TABLE IF NOT EXISTS distill_prompts (
-    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    origin      text        NOT NULL,
-    source_file text        NOT NULL,
-    session_key text        NOT NULL DEFAULT '',
-    ts          timestamptz,
-    prompt      text        NOT NULL,
-    chars       int         NOT NULL,
-    prompt_sha256 bytea     NOT NULL UNIQUE,
-    embedding   vector(768),
-    created_at  timestamptz NOT NULL DEFAULT now()
-);
-"""
-
-_STAGING_INSERT = """
-INSERT INTO distill_prompts
-    (origin, source_file, session_key, prompt, chars, prompt_sha256)
-VALUES (%s, %s, %s, %s, %s, %s)
-ON CONFLICT (prompt_sha256) DO NOTHING
-"""
 
 
 def register(ctx) -> None:
