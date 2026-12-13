@@ -141,11 +141,20 @@ def postgres_dsn():
     from pgvector_memory.config import DEFAULT_DSN
 
     dsn = os.environ.get("PGVECTOR_MEMORY_DSN", DEFAULT_DSN)
+    unavailable = pytest.fail if os.environ.get("GITHUB_ACTIONS") == "true" else pytest.skip
     try:
         with psycopg.connect(dsn, connect_timeout=5) as conn:
-            conn.execute("SELECT 1")
+            exts = {row[0] for row in conn.execute("SELECT extname FROM pg_extension")}
+            has_diskann = (
+                conn.execute("SELECT amname FROM pg_am WHERE amname = 'diskann'").fetchone()
+                is not None
+            )
     except psycopg.OperationalError as exc:
-        pytest.skip(f"PostgreSQL unavailable: {exc}")
+        unavailable(f"PostgreSQL unavailable: {exc}")
+    if "vector" not in exts:
+        unavailable("pgvector extension not installed in this database")
+    if not has_diskann:
+        unavailable("pgvectorscale (diskann access method) not available")
     return dsn
 
 

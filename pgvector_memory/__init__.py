@@ -363,7 +363,7 @@ class PgVectorMemoryProvider(MemoryProvider):
             try:
                 import psycopg
 
-                connect_timeout = int(
+                connect_timeout = float(
                     psycopg.conninfo.conninfo_to_dict(dsn).get(
                         "connect_timeout", _STAGING_TIMEOUT_SECONDS
                     )

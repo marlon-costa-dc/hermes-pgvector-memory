@@ -87,7 +87,9 @@ def test_enqueue_commits_and_deduplicates(postgres_schema_dsn, staging_threads, 
     assert "staging enqueue failed" not in caplog.text
 
 
-@pytest.mark.parametrize(("configured", "expected"), ((3, 3), (0, 10), (20, 10)))
+@pytest.mark.parametrize(
+    ("configured", "expected"), ((3, 3), (0, 10), (20, 10), (0.5, 0.5), (3.5, 3.5))
+)
 def test_staging_preserves_a_stricter_connect_timeout(
     postgres_schema_dsn, staging_threads, monkeypatch, configured, expected
 ):
@@ -103,13 +105,16 @@ def test_staging_preserves_a_stricter_connect_timeout(
             connections.append(conn.info.get_parameters())
         return conn
 
+    with connect(dsn) as baseline:
+        assert baseline.execute("SELECT 1").fetchone() == (1,)
+
     monkeypatch.setattr(psycopg, "connect", record_connect)
     worker = _enqueue(dsn, prompt, staging_threads)
     worker.join(timeout=15)
     assert not worker.is_alive()
     assert len(connections) == 1
     actual = connections[0]
-    assert actual["connect_timeout"] == str(expected)
+    assert float(actual["connect_timeout"]) == expected
     assert actual["options"] == parameters["options"]
     assert actual["application_name"] == parameters["application_name"]
     with connect(postgres_schema_dsn) as conn:
