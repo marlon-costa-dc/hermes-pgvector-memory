@@ -15,7 +15,13 @@ import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-from pgvector_memory import _STAGING_DDL, _STAGING_INSERT, PgVectorMemoryProvider
+from pgvector_memory import (
+    _STAGING_DDL,
+    _STAGING_INSERT,
+    _STAGING_TIMEOUT_SECONDS,
+    PgVectorMemoryProvider,
+)
+from pgvector_memory._staging import enqueue as enqueue_staging
 from pgvector_memory.config import Config
 
 
@@ -91,7 +97,7 @@ def test_enqueue_commits_and_deduplicates(postgres_schema_dsn, staging_threads, 
     ("configured", "expected"), ((3, 3), (0, 10), (20, 10), (0.5, 0.5), (3.5, 3.5))
 )
 def test_staging_preserves_a_stricter_connect_timeout(
-    postgres_schema_dsn, staging_threads, monkeypatch, configured, expected
+    postgres_schema_dsn, monkeypatch, configured, expected
 ):
     dsn = make_conninfo(postgres_schema_dsn, connect_timeout=configured)
     parameters = conninfo_to_dict(dsn)
@@ -101,17 +107,14 @@ def test_staging_preserves_a_stricter_connect_timeout(
 
     def record_connect(*args, **kwargs):
         conn = connect(*args, **kwargs)
-        if threading.current_thread().name == "pgvec-staging":
-            connections.append(conn.info.get_parameters())
+        connections.append(conn.info.get_parameters())
         return conn
 
     with connect(dsn) as baseline:
         assert baseline.execute("SELECT 1").fetchone() == (1,)
 
     monkeypatch.setattr(psycopg, "connect", record_connect)
-    worker = _enqueue(dsn, prompt, staging_threads)
-    worker.join(timeout=15)
-    assert not worker.is_alive()
+    enqueue_staging(dsn, prompt, timeout_seconds=_STAGING_TIMEOUT_SECONDS)
     assert len(connections) == 1
     actual = connections[0]
     assert float(actual["connect_timeout"]) == expected

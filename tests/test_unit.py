@@ -37,92 +37,127 @@ class TestToPgvector:
 
 
 class TestConfig:
+    @pytest.fixture
+    def host_config(self, monkeypatch):
+        import types
+
+        host = types.ModuleType("hermes_cli")
+        config = types.ModuleType("hermes_cli.config")
+        host.config = config
+        monkeypatch.setitem(sys.modules, "hermes_cli", host)
+        monkeypatch.setitem(sys.modules, "hermes_cli.config", config)
+        return config
+
     def test_defaults_are_conservative(self):
         cfg = Config()
-        # Turn capture defaults OFF: it is lossy and grows the table fast.
         assert cfg.auto_capture_turns is False
         assert cfg.auto_recall is True
         assert cfg.mirror_memory_tool is True
 
     def test_env_overrides_config_yaml(self, monkeypatch):
         monkeypatch.setenv("PGVECTOR_MEMORY_DSN", "postgresql://from-env/db")
-        cfg = load_config(cfg_get=lambda key, default=None: "postgresql://from-yaml/db")
+        cfg = load_config({"dsn": "postgresql://from-yaml/db"})
         assert cfg.dsn == "postgresql://from-env/db"
 
     def test_config_yaml_used_when_env_absent(self, monkeypatch):
         monkeypatch.delenv("PGVECTOR_MEMORY_DSN", raising=False)
+        assert load_config({"dsn": "postgresql://from-yaml/db"}).dsn == "postgresql://from-yaml/db"
 
-        def fake_cfg(key, default=None):
-            return "postgresql://from-yaml/db" if key.endswith(".dsn") else default
-
-        assert load_config(cfg_get=fake_cfg).dsn == "postgresql://from-yaml/db"
-
-    def test_falls_back_to_defaults_without_host_config(self, monkeypatch):
+    def test_defaults_without_host_config(self, monkeypatch):
         for var in list(os.environ):
             if var.startswith("PGVECTOR_MEMORY_"):
                 monkeypatch.delenv(var, raising=False)
-        cfg = load_config(cfg_get=None)
-        assert cfg.dsn.endswith("host=/run/postgresql")
-        assert cfg.embed_model == "nomic-embed-text"
+        assert load_config() == Config()
 
-    def test_broken_cfg_get_does_not_crash_startup(self, monkeypatch):
-        monkeypatch.delenv("PGVECTOR_MEMORY_DSN", raising=False)
+    def test_host_config_failure_is_visible(self, host_config):
+        from pgvector_memory import PgVectorMemoryProvider
 
-        def exploding(key, default=None):
+        def exploding():
             raise RuntimeError("config backend down")
 
-        # A memory plugin must not take the whole agent down over config.
-        assert load_config(cfg_get=exploding).dsn == Config().dsn
+        host_config.load_config = exploding
+        host_config.cfg_get = lambda cfg, *keys: None
+        with pytest.raises(RuntimeError, match="config backend down"):
+            _ = PgVectorMemoryProvider().config
 
-    def test_cfg_get_returning_none_falls_back_to_default(self, monkeypatch):
-        """Regression: Hermes' cfg_get returns None for an unset key.
-
-        Measured, not assumed — cfg_get('missing.key', 'default') yields None,
-        the default is NOT applied by the host. Trusting it produced
-        ollama_host=None and an AttributeError on .rstrip() at agent startup.
-        """
+    def test_none_values_use_defaults(self, monkeypatch):
         for var in list(os.environ):
             if var.startswith("PGVECTOR_MEMORY_"):
                 monkeypatch.delenv(var, raising=False)
-
-        cfg = load_config(cfg_get=lambda key, default=None: None)
-        assert cfg.ollama_host == "http://127.0.0.1:11434"
-        assert cfg.dsn == Config().dsn
-        assert cfg.embed_model == "nomic-embed-text"
-        assert cfg.recall_limit == 5
-        assert cfg.auto_recall is True
+        assert load_config(dict.fromkeys(Config().as_dict())) == Config()
 
     def test_blank_config_value_is_treated_as_absent(self, monkeypatch):
         monkeypatch.delenv("PGVECTOR_MEMORY_DSN", raising=False)
-        # A blank DSN is never a deliberate choice; falling back beats
-        # failing to connect to "".
-        cfg = load_config(cfg_get=lambda key, default=None: "   ")
-        assert cfg.dsn == Config().dsn
+        assert load_config({"dsn": "   "}).dsn == Config().dsn
 
-    def test_current_dict_reader_receives_the_host_config(self, monkeypatch):
-        import types
+    @pytest.mark.parametrize("settings", ("not-a-mapping", [], 1))
+    def test_invalid_plugin_section_is_rejected(self, settings):
+        with pytest.raises(TypeError, match="must be a mapping"):
+            load_config(settings)
+
+    def test_current_dict_reader_receives_one_host_snapshot(self, monkeypatch, host_config):
+        from pgvector_memory import PgVectorMemoryProvider
 
         monkeypatch.delenv("PGVECTOR_MEMORY_DSN", raising=False)
         document = {
             "plugins": {"pgvector-memory": {"dsn": "postgresql:///configured", "recall_limit": 9}}
         }
-        host = types.ModuleType("hermes_cli")
-        host_config = types.ModuleType("hermes_cli.config")
-        host_config.load_config = lambda: document
-        host.config = host_config
-        monkeypatch.setitem(sys.modules, "hermes_cli", host)
-        monkeypatch.setitem(sys.modules, "hermes_cli.config", host_config)
-        calls = []
+        loads, calls = [], []
 
-        def cfg_get(config, section, plugin, key):
+        def load_host():
+            loads.append(document)
+            return document
+
+        def cfg_get(config, *keys):
             assert config is document
-            calls.append((section, plugin, key))
-            return config[section][plugin].get(key)
+            calls.append(keys)
+            return config[keys[0]][keys[1]]
 
-        cfg = load_config(cfg_get=cfg_get)
-        assert cfg.dsn == "postgresql:///configured"
-        assert cfg.recall_limit == 9
-        assert ("plugins", "pgvector-memory", "dsn") in calls
+        host_config.load_config = load_host
+        host_config.cfg_get = cfg_get
+        provider = PgVectorMemoryProvider()
+        assert provider.config.dsn == "postgresql:///configured"
+        assert provider.config.recall_limit == 9
+        assert loads == [document]
+        assert calls == [("plugins", "pgvector-memory")]
+
+    def test_save_config_uses_current_store(self, host_config, tmp_path):
+        from pgvector_memory import PgVectorMemoryProvider
+
+        homes, writes = [], []
+
+        class Store:
+            @classmethod
+            def for_home(cls, home):
+                homes.append(home)
+                return cls()
+
+            def patch_keys(self, *, set_keys):
+                writes.append(set_keys)
+
+        host_config.ConfigStore = Store
+        PgVectorMemoryProvider(Config()).save_config(
+            {"recall_limit": 9, "auto_recall": False}, tmp_path
+        )
+        assert homes == [tmp_path]
+        assert writes == [
+            {
+                "plugins.pgvector-memory.recall_limit": 9,
+                "plugins.pgvector-memory.auto_recall": False,
+            }
+        ]
+
+    def test_save_config_failure_is_visible(self, host_config, tmp_path):
+        from pgvector_memory import PgVectorMemoryProvider
+
+        class Store:
+            @classmethod
+            def for_home(cls, home):
+                raise OSError("config storage unavailable")
+
+        host_config.ConfigStore = Store
+        with pytest.raises(OSError, match="config storage unavailable"):
+            PgVectorMemoryProvider(Config()).save_config({"recall_limit": 9}, tmp_path)
 
 
 class TestStoreValidation:
@@ -313,6 +348,63 @@ class TestStagingEnqueue:
         )
         provider.on_pre_compress([{"role": "user", "content": "tiny"}])
         assert recorded == []
+
+
+class TestStagingDeadline:
+    @pytest.mark.parametrize("daemon_caller", (False, True))
+    def test_expired_writer_is_killed_and_reaped(
+        self, monkeypatch, tmp_path, caplog, daemon_caller
+    ):
+        import threading
+
+        import pgvector_memory as module
+
+        script = tmp_path / "blocked_writer.py"
+        script.write_text("import sys, time\nsys.stdin.read()\ntime.sleep(60)\n")
+        monkeypatch.setattr(module, "_STAGING_SCRIPT", script)
+        monkeypatch.setattr(module, "_STAGING_DEADLINE_SECONDS", 0.3)
+        workers, processes = [], []
+        start = threading.Thread.start
+        popen = module.subprocess.Popen
+
+        def record_start(thread):
+            if thread.name == "pgvec-staging":
+                workers.append(thread)
+            return start(thread)
+
+        def record_process(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            processes.append(process)
+            return process
+
+        monkeypatch.setattr(threading.Thread, "start", record_start)
+        monkeypatch.setattr(module.subprocess, "Popen", record_process)
+        provider = module.PgVectorMemoryProvider(Config(dsn="postgresql:///deadline-test"))
+        try:
+            if daemon_caller:
+                caller = threading.Thread(
+                    target=provider._enqueue_staging, args=("durable prompt",), daemon=True
+                )
+                caller.start()
+                caller.join(timeout=2)
+                assert not caller.is_alive()
+            else:
+                provider._enqueue_staging("durable prompt")
+            assert len(workers) == 1
+            workers[0].join(timeout=3)
+            assert not workers[0].is_alive()
+            assert not workers[0].daemon
+            assert len(processes) == 1
+            assert processes[0].poll() is not None
+            assert processes[0].returncode != 0
+            assert "timed out" in caplog.text
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=3)
+            for worker in workers:
+                worker.join(timeout=3)
 
 
 class TestNoiseFilter:
